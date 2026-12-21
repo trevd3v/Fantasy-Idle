@@ -4,7 +4,9 @@ Mobile idle game in classic fantasy style, built with **Godot 4** (Compatibility
 
 ## Prototype: tap-to-fight, Goblin Warrens floors 1–10
 
-- **Tap** anywhere in the fight area to attack the monster.
+- **Full-screen fight area** with a thin resource bar on top. Up to **3 monsters** are on screen at once: tap one to hit it (a tap on empty ground hits the nearest). Adventurers focus the oldest monster.
+- **Bottom bar:** up to 4 quick buttons (customise with *Menu → Setup pins*) and the **Menu** button, which opens a semi-transparent overlay grouped into Permanent (locked placeholders for later systems), This Prestige (Gear, Adventurers, Furnace) and Miscellaneous (Stats, Admin).
+- **Floor controls** on the right edge: up/down arrows and Auto (climb) / Stay (farm).
 - **Floors 1–10** of Goblin Warrens with the design doc's monster mix (odd floors 80/20, even floors 50/50): Cave Rat → Goblin Scavenger → Spearman → Archer → Brute → Shaman.
 - **Floor 10 guardian:** Goblin Elite, 10× health, 30-second timer. If time runs out you drop to floor 9; press *Challenge the Goblin Elite* when ready. Beating it gives a Goblin Soul.
 - **Drops:** every kill gives gold, Goblin essence and XP. XP fills the shared **party level** bar (+4% damage per level, capped at 30).
@@ -12,7 +14,7 @@ Mobile idle game in classic fantasy style, built with **Godot 4** (Compatibility
 - **Gear:** Sword (tap damage), Ring (crit chance), Amulet (party damage), Banner (gold found). Later levels also cost green crystals.
 - **Furnace:** refine 10 essence into 1 green crystal.
 - **Offline progress:** adventurers keep fighting and climbing while the game is closed, up to **12 hours** (24 hours with premium). They never fight the guardian offline.
-- **Admin tab** (for testing): premium toggle, skip forward X days with N check-ins per day, add gold/essence/crystals, reset progress.
+- **Admin** (for testing, in the menu): premium toggle, skip forward X days with N check-ins per day, add gold/essence/crystals, reset progress.
 - Progress saves every 10 seconds and on close (`user://save.json`).
 
 All art is placeholder pixel sprites drawn in code (`scripts/monster_view.gd`).
@@ -37,7 +39,8 @@ All art is placeholder pixel sprites drawn in code (`scripts/monster_view.gd`).
 | `scripts/game_data.gd` | All tuning numbers: monsters, floor mix, gear, adventurers, costs |
 | `scripts/game_state.gd` | Autoload `GameState`: combat, rewards, purchases, offline progress, save/load |
 | `scripts/main.gd` | Builds the portrait UI in code and wires it to `GameState` |
-| `scripts/monster_view.gd` | Placeholder pixel monster drawing and hit effects |
+| `scripts/monster_view.gd` | Placeholder pixel monster drawing, HP bar and hit effects |
+| `scripts/pixel_icon.gd` | Placeholder pixel icons for buttons |
 | `tests/balance_sim.gd` | Headless balance sim + offline checks |
 
 ## Balance check

@@ -5,6 +5,10 @@ extends Control
 const Data := preload("res://scripts/game_data.gd")
 
 var monster_id := ""
+var hp_ratio := 1.0
+var show_hp_bar := true
+var fill := 0.62  # share of the control the sprite fills (before monster scale)
+var _sprite_rect := Rect2()
 var _flash := 0.0
 var _squash := 0.0
 var _fade := 1.0
@@ -14,6 +18,8 @@ var _t := 0.0
 
 func show_monster(id: String) -> void:
 	monster_id = id
+	hp_ratio = 1.0
+	visible = true
 	_dying = false
 	_fade = 0.0
 	_flash = 0.0
@@ -29,12 +35,29 @@ func die() -> void:
 	_dying = true
 
 
+func clear() -> void:
+	monster_id = ""
+	_dying = false
+	visible = false
+
+
+func is_alive() -> bool:
+	return visible and monster_id != "" and not _dying
+
+
+## The sprite's area in this control's local coordinates, for tap hit tests.
+func sprite_rect() -> Rect2:
+	return _sprite_rect
+
+
 func _process(delta: float) -> void:
 	_t += delta
 	_flash = maxf(_flash - delta * 6.0, 0.0)
 	_squash = maxf(_squash - delta * 8.0, 0.0)
 	if _dying:
 		_fade = maxf(_fade - delta * 5.0, 0.0)
+		if _fade <= 0.0:
+			clear()
 	else:
 		_fade = minf(_fade + delta * 6.0, 1.0)
 	queue_redraw()
@@ -49,7 +72,7 @@ func _draw() -> void:
 	palette.merge(m.palette, true)
 
 	var scale_f: float = m.scale
-	var px := floorf(minf(size.x, size.y) / 16.0 * 0.62 * scale_f)
+	var px := floorf(minf(size.x, size.y) / 16.0 * fill * scale_f)
 	var bob := sin(_t * 3.0) * px * 0.25
 	var sx := 1.0 + _squash * 0.12
 	var sy := 1.0 - _squash * 0.12
@@ -57,6 +80,7 @@ func _draw() -> void:
 	var h := 16.0 * px * sy
 	var origin := Vector2((size.x - w) * 0.5, size.y - h - px * 1.5 + bob)
 	var alpha := _fade
+	_sprite_rect = Rect2(origin, Vector2(w, h))
 
 	# Shadow
 	draw_set_transform(Vector2(size.x * 0.5, size.y - px * 1.2), 0.0, Vector2(1.0, 0.25))
@@ -75,6 +99,12 @@ func _draw() -> void:
 			c.a = alpha
 			draw_rect(Rect2(origin + Vector2(x * px * sx, y * px * sy), Vector2(ceilf(px * sx), ceilf(px * sy))), c)
 	_draw_weapon(m.weapon, origin, px * sx, px * sy, alpha, false)
+
+	if show_hp_bar and not _dying:
+		var bw := maxf(w * 0.7, 90.0)
+		var bar := Rect2(Vector2((size.x - bw) * 0.5, origin.y - px * 2.2), Vector2(bw, maxf(px * 0.8, 8.0)))
+		draw_rect(bar.grow(2.0), Color(0.05, 0.03, 0.08, 0.85 * alpha))
+		draw_rect(Rect2(bar.position, Vector2(bar.size.x * clampf(hp_ratio, 0.0, 1.0), bar.size.y)), Color(0.85, 0.29, 0.29, alpha))
 
 
 func _draw_weapon(kind: String, o: Vector2, pw: float, ph: float, alpha: float, behind: bool) -> void:

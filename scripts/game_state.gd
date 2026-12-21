@@ -8,9 +8,10 @@ const SAVE_VERSION := 1
 const RESPAWN_DELAY := 0.25
 
 signal changed
-signal monster_spawned(monster_id: String, max_hp: float, is_guardian: bool)
-signal monster_hit(amount: float, crit: bool, from_tap: bool)
-signal monster_killed(monster_id: String, gold: float, essence: int, xp: float)
+signal monster_spawned(slot: int, monster_id: String, is_guardian: bool)
+signal monster_hit(slot: int, amount: float, crit: bool, from_tap: bool)
+signal monster_killed(slot: int, monster_id: String, gold: float, essence: int, xp: float)
+signal monsters_cleared
 signal leveled_up(level: int)
 signal floor_changed(floor_num: int)
 signal guardian_failed
@@ -37,13 +38,15 @@ var premium := false
 var pins: Array = ["gear", "adventurers", "furnace"]
 const MAX_PINS := 4
 
-# Runtime combat state
-var monster_id := ""
-var monster_hp := 0.0
-var monster_max_hp := 0.0
-var is_guardian := false
+# Runtime combat state. Several monsters are on screen at once, each in a
+# slot (0..MAX_ALIVE-1). The guardian appears alone in GUARDIAN_SLOT.
+const MAX_ALIVE := 3
+const GUARDIAN_SLOT := 3
+var monsters: Array = []  # [{slot, id, hp, max_hp, guardian}], oldest first
+var spawned_on_floor := 0
+var _pending := {}  # slot -> seconds until a monster spawns there
+var is_guardian := false  # a guardian is on screen
 var guardian_time_left := 0.0
-var respawn_timer := 0.0
 var rng := RandomNumberGenerator.new()
 var _save_timer := 0.0
 
@@ -51,19 +54,22 @@ var _save_timer := 0.0
 func _ready() -> void:
 	rng.randomize()
 	load_game()
-	_spawn_monster()
+	_reset_floor_monsters()
 
 
 func _process(delta: float) -> void:
-	if respawn_timer > 0.0:
-		respawn_timer -= delta
-		if respawn_timer <= 0.0:
-			_spawn_monster()
-	elif monster_hp > 0.0:
+	for slot in _pending.keys():
+		_pending[slot] -= delta
+		if _pending[slot] <= 0.0:
+			_pending.erase(slot)
+			if _can_spawn_normal():
+				_spawn(slot, false)
+	if monsters.size() > 0:
+		# Adventurers focus the oldest monster on screen.
 		var dps := party_dps()
 		if dps > 0.0:
-			_damage(dps * delta, false, false)
-		if is_guardian and monster_hp > 0.0:
+			_damage(0, dps * delta, false, false)
+		if is_guardian:
 			guardian_time_left -= delta
 			if guardian_time_left <= 0.0:
 				_fail_guardian()
@@ -114,50 +120,97 @@ func at_level_cap() -> bool:
 
 # ---------------------------------------------------------------- combat
 
-func tap() -> void:
-	if monster_hp <= 0.0 or respawn_timer > 0.0:
+## Tap the monster at index i in `monsters` (-1 = the oldest one).
+func tap(i: int = -1) -> void:
+	if monsters.is_empty():
 		return
+	if i < 0 or i >= monsters.size():
+		i = 0
 	var dmg := tap_damage()
 	var crit := rng.randf() < crit_chance()
 	if crit:
 		dmg *= Data.CRIT_MULT
-	_damage(dmg, crit, true)
+	_damage(i, dmg, crit, true)
 
 
-func _damage(amount: float, crit: bool, from_tap: bool) -> void:
-	monster_hp = maxf(monster_hp - amount, 0.0)
-	monster_hit.emit(amount, crit, from_tap)
-	if monster_hp <= 0.0:
-		_kill()
+func index_of_slot(slot: int) -> int:
+	for i in monsters.size():
+		if monsters[i].slot == slot:
+			return i
+	return -1
 
 
-func _spawn_monster() -> void:
-	respawn_timer = 0.0
-	var guardian_up := floor_num == Data.GUARDIAN_FLOOR and not zone_cleared \
-		and kills_on_floor == Data.MONSTERS_PER_FLOOR - 1
-	is_guardian = guardian_up
-	if guardian_up:
-		monster_id = Data.GUARDIAN_ID
+func _damage(i: int, amount: float, crit: bool, from_tap: bool) -> void:
+	var m: Dictionary = monsters[i]
+	m.hp = maxf(m.hp - amount, 0.0)
+	monster_hit.emit(m.slot, amount, crit, from_tap)
+	if m.hp <= 0.0:
+		_kill(i)
+
+
+func _guardian_floor_pending() -> bool:
+	return floor_num == Data.GUARDIAN_FLOOR and not zone_cleared
+
+
+func _can_spawn_normal() -> bool:
+	var limit := Data.MONSTERS_PER_FLOOR - (1 if _guardian_floor_pending() else 0)
+	return spawned_on_floor < limit and not is_guardian
+
+
+func _spawn(slot: int, guardian: bool) -> void:
+	var id: String = Data.GUARDIAN_ID if guardian else Data.pick_monster(floor_num, rng)
+	var max_hp: float = Data.floor_hp(floor_num) * Data.MONSTERS[id].hp
+	monsters.append({"slot": slot, "id": id, "hp": max_hp, "max_hp": max_hp, "guardian": guardian})
+	if guardian:
+		is_guardian = true
 		guardian_time_left = Data.GUARDIAN_TIME
 	else:
-		monster_id = Data.pick_monster(floor_num, rng)
-	monster_max_hp = Data.floor_hp(floor_num) * Data.MONSTERS[monster_id].hp
-	monster_hp = monster_max_hp
-	monster_spawned.emit(monster_id, monster_max_hp, is_guardian)
+		spawned_on_floor += 1
+	monster_spawned.emit(slot, id, guardian)
 
 
-func _kill() -> void:
-	var m: Dictionary = Data.MONSTERS[monster_id]
+## Queue spawns for empty slots, or bring in the guardian once its floor is clear.
+func _fill(stagger := true) -> void:
+	if is_guardian:
+		return
+	if _guardian_floor_pending() and kills_on_floor >= Data.MONSTERS_PER_FLOOR - 1 and monsters.is_empty():
+		_pending.clear()
+		_spawn(GUARDIAN_SLOT, true)
+		return
+	var queued := 0
+	for slot in MAX_ALIVE:
+		if index_of_slot(slot) >= 0 or _pending.has(slot):
+			continue
+		if spawned_on_floor + _pending.size() >= Data.MONSTERS_PER_FLOOR - (1 if _guardian_floor_pending() else 0):
+			break
+		_pending[slot] = RESPAWN_DELAY + (queued * 0.35 if stagger else 0.0) + rng.randf_range(0.0, 0.3)
+		queued += 1
+
+
+## Clear the screen and refill for the current floor and kill count.
+func _reset_floor_monsters() -> void:
+	monsters.clear()
+	_pending.clear()
+	is_guardian = false
+	spawned_on_floor = kills_on_floor
+	monsters_cleared.emit()
+	_fill()
+
+
+func _kill(i: int) -> void:
+	var mon: Dictionary = monsters[i]
+	monsters.remove_at(i)
+	var m: Dictionary = Data.MONSTERS[mon.id]
 	var g: float = Data.floor_gold(floor_num) * m.gold * gold_mult()
 	var e: int = m.essence
-	var x := Data.floor_xp(floor_num) * (10.0 if is_guardian else 1.0)
+	var x := Data.floor_xp(floor_num) * (10.0 if mon.guardian else 1.0)
 	gold += g
 	essence += e
 	total_kills += 1
 	_add_xp(x)
-	monster_killed.emit(monster_id, g, e, x)
+	monster_killed.emit(mon.slot, mon.id, g, e, x)
 
-	if is_guardian:
+	if mon.guardian:
 		is_guardian = false
 		souls += 1
 		zone_cleared = true
@@ -171,8 +224,12 @@ func _kill() -> void:
 		if auto_advance and floor_num < highest_floor:
 			floor_num += 1
 			floor_changed.emit(floor_num)
+			changed.emit()
+			_reset_floor_monsters()
+			return
+		spawned_on_floor = 0
 	changed.emit()
-	respawn_timer = RESPAWN_DELAY
+	_fill()
 
 
 func _add_xp(amount: float) -> void:
@@ -189,14 +246,13 @@ func _add_xp(amount: float) -> void:
 
 func _fail_guardian() -> void:
 	# Drop back to farm the floor below, as in the design doc.
-	is_guardian = false
 	auto_advance = false
 	floor_num = Data.GUARDIAN_FLOOR - 1
 	kills_on_floor = 0
 	guardian_failed.emit()
 	floor_changed.emit(floor_num)
 	changed.emit()
-	_spawn_monster()
+	_reset_floor_monsters()
 
 
 func can_challenge_guardian() -> bool:
@@ -211,7 +267,7 @@ func challenge_guardian() -> void:
 	auto_advance = true
 	floor_changed.emit(floor_num)
 	changed.emit()
-	_spawn_monster()
+	_reset_floor_monsters()
 
 
 func change_floor(delta_floor: int) -> void:
@@ -220,10 +276,9 @@ func change_floor(delta_floor: int) -> void:
 		return
 	floor_num = target
 	kills_on_floor = 0
-	is_guardian = false
 	floor_changed.emit(floor_num)
 	changed.emit()
-	_spawn_monster()
+	_reset_floor_monsters()
 
 
 func set_auto_advance(on: bool) -> void:
@@ -431,7 +486,7 @@ func admin_skip(days: float, check_ins_per_day: int) -> Dictionary:
 			total[k] += r[k]
 	total.sessions = sessions
 	total.end_floor = floor_num
-	_spawn_monster()
+	_reset_floor_monsters()
 	save_game()
 	return total
 
@@ -481,4 +536,4 @@ func reset_save() -> void:
 		adventurers[k] = 0
 	floor_changed.emit(floor_num)
 	changed.emit()
-	_spawn_monster()
+	_reset_floor_monsters()

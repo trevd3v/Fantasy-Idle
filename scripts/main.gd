@@ -21,6 +21,14 @@ const COL_XP := Color("5aa0d8")
 const COL_BAR := Color("120c1a")
 
 const TOP_H := 92.0
+## Where each monster slot sits in the fight area (fractions of its size).
+## Slots 0-2 hold normal monsters; slot 3 is the guardian's.
+const SLOT_RECTS := [
+	Rect2(0.00, 0.02, 0.46, 0.44),
+	Rect2(0.40, 0.24, 0.46, 0.44),
+	Rect2(0.04, 0.54, 0.46, 0.44),
+	Rect2(0.04, 0.08, 0.80, 0.92),
+]
 const BOTTOM_H := 124.0
 
 ## Panels that open on the overlay. "section" places them in the menu.
@@ -60,7 +68,9 @@ var hp_bar: ProgressBar
 var hp_label: Label
 var kills_bar: ProgressBar
 var timer_label: Label
-var monster_view: Control
+var monster_views: Array = []  # one per slot; the last is the guardian
+var monster_area: Control
+var guardian_box: Control
 var party_box: HBoxContainer
 var stats_label: Label
 var challenge_btn: Button
@@ -96,6 +106,7 @@ var premium_check: CheckButton
 var stats_page_label: Label
 
 var _auto_accum := 0.0
+var _auto_slot := 0
 var _auto_float_timer := 0.0
 var _toast_tween: Tween
 var _taps := 0
@@ -112,14 +123,17 @@ func _ready() -> void:
 	gs.monster_spawned.connect(_on_monster_spawned)
 	gs.monster_hit.connect(_on_monster_hit)
 	gs.monster_killed.connect(_on_monster_killed)
+	gs.monsters_cleared.connect(func() -> void:
+		for v in monster_views:
+			v.clear())
 	gs.leveled_up.connect(func(l: int) -> void: _show_toast("Party level %d!  +4%% damage" % l, COL_XP))
 	gs.floor_changed.connect(func(_f: int) -> void: _refresh())
 	gs.guardian_failed.connect(func() -> void: _show_toast("The Goblin Elite holds! Get stronger and challenge it again.", COL_HP))
 	gs.guardian_defeated.connect(func() -> void: _show_toast("Goblin Elite defeated! +1 Goblin Soul. Goblin Warrens cleared!", COL_SOUL))
 	gs.offline_earned.connect(_on_offline)
 
-	if gs.monster_id != "":
-		_on_monster_spawned(gs.monster_id, gs.monster_max_hp, gs.is_guardian)
+	for m in gs.monsters:
+		_on_monster_spawned(m.slot, m.id, m.guardian)
 	_refresh()
 
 
@@ -135,10 +149,14 @@ func _safe_top_inset() -> float:
 
 
 func _process(delta: float) -> void:
-	hp_bar.max_value = gs.monster_max_hp
-	hp_bar.value = gs.monster_hp
-	hp_label.text = "%s / %s" % [Data.fmt(ceilf(gs.monster_hp)), Data.fmt(gs.monster_max_hp)]
-	timer_label.visible = gs.is_guardian
+	for m in gs.monsters:
+		monster_views[m.slot].hp_ratio = m.hp / m.max_hp
+		if m.guardian:
+			hp_bar.max_value = m.max_hp
+			hp_bar.value = m.hp
+			hp_label.text = "%s / %s" % [Data.fmt(ceilf(m.hp)), Data.fmt(m.max_hp)]
+	guardian_box.visible = gs.is_guardian
+	tap_hint.visible = not gs.is_guardian
 	if gs.is_guardian:
 		timer_label.text = "%.1fs" % maxf(gs.guardian_time_left, 0.0)
 		timer_label.modulate = COL_HP if gs.guardian_time_left < 10.0 else COL_TEXT
@@ -147,7 +165,7 @@ func _process(delta: float) -> void:
 	if _auto_float_timer >= 0.6:
 		_auto_float_timer = 0.0
 		if _auto_accum > 0.0:
-			_spawn_float(Data.fmt(_auto_accum), Color("9fd0ff"), false, true)
+			_spawn_float(Data.fmt(_auto_accum), Color("9fd0ff"), false, true, false, _auto_slot)
 			_auto_accum = 0.0
 			for chip in party_box.get_children():
 				var tw := create_tween()
@@ -166,32 +184,58 @@ func _on_arena_input(event: InputEvent) -> void:
 		# emulated mouse events on devices to avoid double hits.
 		pressed = not DisplayServer.is_touchscreen_available()
 	if pressed:
-		gs.tap()
+		gs.tap(_monster_at(event.position))
 		_taps += 1
 		if _taps == 5:
 			create_tween().tween_property(tap_hint, "modulate:a", 0.0, 0.6)
 		arena.accept_event()
 
 
-func _on_monster_spawned(id: String, _max_hp: float, guardian: bool) -> void:
-	var m: Dictionary = Data.MONSTERS[id]
-	monster_name.text = ("GUARDIAN: " if guardian else "") + m.name
-	monster_name.modulate = COL_SOUL if guardian else COL_TEXT
-	monster_view.show_monster(id)
+## Index in gs.monsters of the monster under a tap, or the nearest one, so a
+## tap anywhere in the fight area still hits something.
+func _monster_at(p: Vector2) -> int:
+	var best := -1
+	var best_d := INF
+	for i in gs.monsters.size():
+		var v: Control = monster_views[gs.monsters[i].slot]
+		var r: Rect2 = v.sprite_rect()
+		r.position += v.position + monster_area.position
+		if r.grow(10.0).has_point(p):
+			return i
+		var d := p.distance_squared_to(r.get_center())
+		if d < best_d:
+			best_d = d
+			best = i
+	return best
+
+
+func _slot_center(slot: int) -> Vector2:
+	var v: Control = monster_views[slot]
+	var r: Rect2 = v.sprite_rect()
+	if r.size == Vector2.ZERO:
+		return monster_area.position + v.position + v.size * 0.5
+	return monster_area.position + v.position + r.get_center()
+
+
+func _on_monster_spawned(slot: int, id: String, guardian: bool) -> void:
+	monster_views[slot].show_monster(id)
+	if guardian:
+		monster_name.text = "GUARDIAN: " + Data.MONSTERS[id].name
 	_refresh()
 
 
-func _on_monster_hit(amount: float, crit: bool, from_tap: bool) -> void:
+func _on_monster_hit(slot: int, amount: float, crit: bool, from_tap: bool) -> void:
 	if from_tap:
-		monster_view.hit()
-		_spawn_float(("CRIT " if crit else "") + Data.fmt(amount), COL_GOLD if crit else COL_TEXT, crit, false)
+		monster_views[slot].hit()
+		_spawn_float(("CRIT " if crit else "") + Data.fmt(amount), COL_GOLD if crit else COL_TEXT, crit, false, false, slot)
 	else:
 		_auto_accum += amount
+		_auto_slot = slot
 
 
-func _on_monster_killed(_id: String, g: float, e: int, _x: float) -> void:
-	monster_view.die()
-	_spawn_float("+%s gold  +%d essence" % [Data.fmt(g), e], COL_GOLD, false, false, true)
+func _on_monster_killed(slot: int, _id: String, g: float, e: int, _x: float) -> void:
+	monster_views[slot].die()
+	_spawn_float("+%s gold  +%d essence" % [Data.fmt(g), e], COL_GOLD, false, false, true, slot)
 
 
 func _on_offline(r: Dictionary) -> void:
@@ -381,21 +425,21 @@ func _refresh_panels() -> void:
 
 # ---------------------------------------------------------------- effects
 
-func _spawn_float(text: String, color: Color, big: bool, small: bool, reward := false) -> void:
+func _spawn_float(text: String, color: Color, big: bool, small: bool, reward := false, slot := 0) -> void:
 	var l := Label.new()
 	l.text = text
-	l.add_theme_font_size_override("font_size", 46 if big else (24 if small else 36))
+	l.add_theme_font_size_override("font_size", 44 if big else (22 if small else (26 if reward else 34)))
 	l.add_theme_color_override("font_color", color)
 	l.add_theme_color_override("font_outline_color", Color(0, 0, 0))
 	l.add_theme_constant_override("outline_size", 8)
 	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	arena.add_child(l)
-	var center := monster_view.position + monster_view.size * Vector2(0.5, 0.45)
-	var jitter := Vector2(randf_range(-120, 120), randf_range(-80, 40))
+	var center := _slot_center(slot)
+	var jitter := Vector2(randf_range(-70, 70), randf_range(-70, 10))
 	if reward:
-		jitter = Vector2(0, 120)
+		jitter = Vector2(-40, 40)
 	elif small:
-		jitter = Vector2(randf_range(-200, -110), randf_range(20, 90))
+		jitter = Vector2(randf_range(-110, -60), randf_range(10, 60))
 	l.position = center + jitter - Vector2(60, 0)
 	var tw := create_tween().set_parallel(true)
 	tw.tween_property(l, "position:y", l.position.y - (150.0 if reward else 120.0), 0.9).set_ease(Tween.EASE_OUT).set_trans(Tween.TRANS_CUBIC)
@@ -526,9 +570,14 @@ func _build_arena() -> void:
 	kills_bar.custom_minimum_size.y = 8
 	head.add_child(kills_bar)
 
+	var gbox := VBoxContainer.new()
+	gbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	gbox.add_theme_constant_override("separation", 6)
+	head.add_child(gbox)
+	guardian_box = gbox
 	var name_row := HBoxContainer.new()
 	name_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	head.add_child(name_row)
+	gbox.add_child(name_row)
 	monster_name = Label.new()
 	monster_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	monster_name.add_theme_font_size_override("font_size", 30)
@@ -540,7 +589,7 @@ func _build_arena() -> void:
 	var hp_stack := Control.new()
 	hp_stack.custom_minimum_size.y = 30
 	hp_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	head.add_child(hp_stack)
+	gbox.add_child(hp_stack)
 	hp_bar = _bar(COL_HP)
 	hp_bar.set_anchors_preset(Control.PRESET_FULL_RECT)
 	hp_stack.add_child(hp_bar)
@@ -550,18 +599,35 @@ func _build_arena() -> void:
 	hp_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	hp_stack.add_child(hp_label)
 
-	monster_view = MonsterView.new()
-	monster_view.set_anchors_preset(Control.PRESET_FULL_RECT)
-	monster_view.offset_top = 190
-	monster_view.offset_bottom = -190
-	monster_view.offset_left = 70
-	monster_view.offset_right = -70
-	monster_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	arena.add_child(monster_view)
+	# Monsters stand in slots spread over the fight area; the guardian gets
+	# the whole area to itself.
+	monster_area = Control.new()
+	monster_area.set_anchors_preset(Control.PRESET_FULL_RECT)
+	monster_area.offset_top = 110
+	monster_area.offset_bottom = -150
+	monster_area.offset_left = 10
+	monster_area.offset_right = -10
+	monster_area.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	arena.add_child(monster_area)
+	for slot in gs.MAX_ALIVE + 1:
+		var v := MonsterView.new()
+		v.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		v.visible = false
+		var r: Rect2 = SLOT_RECTS[slot]
+		v.anchor_left = r.position.x
+		v.anchor_top = r.position.y
+		v.anchor_right = r.end.x
+		v.anchor_bottom = r.end.y
+		if slot == gs.GUARDIAN_SLOT:
+			v.show_hp_bar = false
+		else:
+			v.fill = 0.82
+		monster_area.add_child(v)
+		monster_views.append(v)
 
 	tap_hint = _small_label("Tap anywhere to attack!", COL_DIM)
 	tap_hint.set_anchors_preset(Control.PRESET_TOP_WIDE)
-	tap_hint.offset_top = 165
+	tap_hint.offset_top = 60
 	tap_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	arena.add_child(tap_hint)
 
