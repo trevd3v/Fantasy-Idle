@@ -33,6 +33,9 @@ var gear := {"weapon": 0, "ring": 0, "amulet": 0, "banner": 0}
 var adventurers := {"squire": 0, "archer": 0}
 var total_kills := 0
 var premium := false
+## Quick buttons on the bottom bar (panel ids), customisable by the player.
+var pins: Array = ["gear", "adventurers", "furnace"]
+const MAX_PINS := 4
 
 # Runtime combat state
 var monster_id := ""
@@ -292,7 +295,7 @@ func save_game() -> void:
 		"floor_num": floor_num, "highest_floor": highest_floor,
 		"kills_on_floor": kills_on_floor, "zone_cleared": zone_cleared,
 		"auto_advance": auto_advance, "gear": gear, "adventurers": adventurers,
-		"total_kills": total_kills, "premium": premium,
+		"total_kills": total_kills, "premium": premium, "pins": pins,
 	}
 	var f := FileAccess.open(SAVE_PATH, FileAccess.WRITE)
 	if f:
@@ -319,6 +322,9 @@ func load_game() -> void:
 	auto_advance = bool(d.get("auto_advance", true))
 	total_kills = int(d.get("total_kills", 0))
 	premium = bool(d.get("premium", false))
+	var sp = d.get("pins", null)
+	if typeof(sp) == TYPE_ARRAY:
+		pins = sp.slice(0, MAX_PINS)
 	var sg: Dictionary = d.get("gear", {})
 	for k in gear.keys():
 		gear[k] = int(sg.get(k, 0))
@@ -435,6 +441,18 @@ func admin_add(g: float, e: int, c: int) -> void:
 	essence += e
 	crystals += c
 	changed.emit()
+
+
+func toggle_pin(id: String) -> bool:
+	if pins.has(id):
+		pins.erase(id)
+	elif pins.size() < MAX_PINS:
+		pins.append(id)
+	else:
+		return false
+	changed.emit()
+	save_game()
+	return true
 
 
 func set_premium(on: bool) -> void:

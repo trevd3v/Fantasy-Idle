@@ -1,8 +1,11 @@
 extends Control
-## Main screen: builds the portrait UI in code and connects it to GameState.
+## Main screen: a thin resource bar on top, a full-screen fight area, and a
+## bottom bar with customisable quick buttons plus a menu button. Menus open on
+## a semi-transparent overlay above the fight, which keeps running underneath.
 
 const Data := preload("res://scripts/game_data.gd")
 const MonsterView := preload("res://scripts/monster_view.gd")
+const PixelIcon := preload("res://scripts/pixel_icon.gd")
 
 const COL_BG := Color("1d1626")
 const COL_PANEL := Color("2b2140")
@@ -15,39 +18,82 @@ const COL_TEXT := Color("ece6f5")
 const COL_DIM := Color("a89cc0")
 const COL_HP := Color("d84a4a")
 const COL_XP := Color("5aa0d8")
+const COL_BAR := Color("120c1a")
+
+const TOP_H := 92.0
+const BOTTOM_H := 124.0
+
+## Panels that open on the overlay. "section" places them in the menu.
+const PANELS := {
+	"gear": {"title": "Gear", "icon": "gear", "section": "prestige"},
+	"adventurers": {"title": "Adventurers", "icon": "adventurers", "section": "prestige"},
+	"furnace": {"title": "Furnace", "icon": "furnace", "section": "prestige"},
+	"stats": {"title": "Stats", "icon": "stats", "section": "misc"},
+	"admin": {"title": "Admin", "icon": "admin", "section": "misc"},
+}
+const PANEL_ORDER := ["gear", "adventurers", "furnace", "stats", "admin"]
+## Systems from the design doc that are not in the prototype yet.
+const LOCKED := [
+	["Prestige", "prestige", "Party Lv 20"],
+	["Soul Altar", "rune", "Boss Lv 1"],
+	["Chests", "chest", "Soon"],
+	["Store", "store", "Soon"],
+]
 
 var gs: Node
+var top_inset := 0.0
 
+# Top bar
+var level_label: Label
+var xp_bar: ProgressBar
+var xp_label: Label
 var gold_label: Label
 var essence_label: Label
 var crystal_label: Label
 var soul_label: Label
-var level_label: Label
-var xp_bar: ProgressBar
-var xp_label: Label
-var floor_label: Label
-var prev_btn: Button
-var next_btn: Button
-var auto_check: CheckButton
-var kills_bar: ProgressBar
-var kills_label: Label
+
+# Fight area
 var arena: Control
+var zone_label: Label
 var monster_name: Label
 var hp_bar: ProgressBar
 var hp_label: Label
+var kills_bar: ProgressBar
 var timer_label: Label
 var monster_view: Control
 var party_box: HBoxContainer
 var stats_label: Label
 var challenge_btn: Button
-var toast: Label
 var tap_hint: Label
+var up_btn: Button
+var down_btn: Button
+var floor_num_label: Label
+var auto_btn: Button
+var toast: Label
 
+# Bottom bar and overlay
+var pin_bar: HBoxContainer
+var menu_btn: Button
+var menu_icon: Control
+var overlay: Panel
+var overlay_title: Label
+var back_btn: Button
+var setup_pins_btn: Button
+var pin_hint: Label
+var pages := {}
+var menu_items := {}
+var current_page := ""
+var opened_from_menu := false
+var pin_edit := false
+var _pins_drawn := ""
+
+# Panel contents
 var gear_rows := {}
 var adv_rows := {}
 var refine_btn: Button
 var furnace_label: Label
 var premium_check: CheckButton
+var stats_page_label: Label
 
 var _auto_accum := 0.0
 var _auto_float_timer := 0.0
@@ -59,6 +105,7 @@ func _ready() -> void:
 	gs = get_node("/root/GameState")
 	set_anchors_preset(Control.PRESET_FULL_RECT)
 	theme = _make_theme()
+	top_inset = _safe_top_inset()
 	_build_ui()
 
 	gs.changed.connect(_refresh)
@@ -74,6 +121,17 @@ func _ready() -> void:
 	if gs.monster_id != "":
 		_on_monster_spawned(gs.monster_id, gs.monster_max_hp, gs.is_guardian)
 	_refresh()
+
+
+func _safe_top_inset() -> float:
+	# Keep the top bar below a phone's notch or status bar.
+	if not OS.has_feature("mobile"):
+		return 0.0
+	var safe := DisplayServer.get_display_safe_area()
+	var screen := DisplayServer.screen_get_size()
+	if screen.y <= 0:
+		return 0.0
+	return safe.position.y * get_viewport_rect().size.y / screen.y
 
 
 func _process(delta: float) -> void:
@@ -163,33 +221,108 @@ func _dur(seconds: float) -> String:
 	return "%dm" % mins
 
 
+# ---------------------------------------------------------------- overlay
+
+## Open a page on the overlay: "menu" or a panel id. "" closes the overlay.
+func open_page(id: String, from_menu := false) -> void:
+	current_page = id
+	opened_from_menu = from_menu
+	if id != "menu":
+		pin_edit = false
+	overlay.visible = id != ""
+	for k in pages:
+		pages[k].visible = k == id
+	if id == "menu":
+		overlay_title.text = "Menu"
+	elif id != "":
+		overlay_title.text = PANELS[id].title
+	back_btn.visible = id != "" and id != "menu" and from_menu
+	setup_pins_btn.visible = id == "menu"
+	menu_icon.icon = "menu" if id == "" else "close"
+	_refresh()
+
+
+func _on_menu_pressed() -> void:
+	open_page("" if current_page != "" else "menu")
+
+
+func _on_pin_pressed(id: String) -> void:
+	open_page("" if current_page == id else id)
+
+
+func _on_menu_item(id: String) -> void:
+	if pin_edit:
+		if not gs.toggle_pin(id):
+			_show_toast("You can pin up to %d buttons. Unpin one first." % gs.MAX_PINS, COL_DIM)
+		return
+	open_page(id, true)
+
+
 # ---------------------------------------------------------------- refresh
 
 func _refresh() -> void:
 	gold_label.text = Data.fmt(gs.gold)
-	essence_label.text = str(gs.essence)
-	crystal_label.text = str(gs.crystals)
+	essence_label.text = Data.fmt(gs.essence)
+	crystal_label.text = Data.fmt(gs.crystals)
 	soul_label.text = str(gs.souls)
 
-	level_label.text = "Party Lv %d%s" % [gs.party_level, " (cap)" if gs.at_level_cap() else ""]
+	level_label.text = "Lv %d" % gs.party_level
 	xp_bar.max_value = gs.xp_needed()
 	xp_bar.value = gs.xp if not gs.at_level_cap() else gs.xp_needed()
-	xp_label.text = "%s / %s XP" % [Data.fmt(gs.xp), Data.fmt(gs.xp_needed())]
+	xp_label.text = "Level capped" if gs.at_level_cap() else "%s / %s XP" % [Data.fmt(gs.xp), Data.fmt(gs.xp_needed())]
 
-	floor_label.text = "%s · Floor %d" % [Data.ZONE_NAME, gs.floor_num]
-	prev_btn.disabled = gs.floor_num <= 1
-	next_btn.disabled = gs.floor_num >= gs.highest_floor
-	auto_check.set_pressed_no_signal(gs.auto_advance)
+	zone_label.text = "%s · Floor %d · %d/%d" % [Data.ZONE_NAME, gs.floor_num, gs.kills_on_floor, Data.MONSTERS_PER_FLOOR]
+	if gs.zone_cleared and gs.floor_num == Data.LAST_FLOOR:
+		zone_label.text += " · cleared (end of prototype)"
 	kills_bar.max_value = Data.MONSTERS_PER_FLOOR
 	kills_bar.value = gs.kills_on_floor
-	kills_label.text = "Monsters %d / %d" % [gs.kills_on_floor, Data.MONSTERS_PER_FLOOR]
-	if gs.zone_cleared and gs.floor_num == Data.LAST_FLOOR:
-		kills_label.text += "  ·  Zone cleared (end of prototype)"
+	floor_num_label.text = str(gs.floor_num)
+	up_btn.disabled = gs.floor_num >= gs.highest_floor
+	down_btn.disabled = gs.floor_num <= 1
+	auto_btn.set_pressed_no_signal(gs.auto_advance)
+	auto_btn.text = "Auto" if gs.auto_advance else "Stay"
 
-	stats_label.text = "Tap %s   ·   Party %s/s   ·   Crit %d%%" % [
-		Data.fmt(gs.tap_damage()), Data.fmt(gs.party_dps()), roundi(gs.crit_chance() * 100.0)]
+	stats_label.text = "Tap %s  ·  Party %s/s" % [Data.fmt(gs.tap_damage()), Data.fmt(gs.party_dps())]
 	challenge_btn.visible = gs.can_challenge_guardian() and gs.floor_num != Data.GUARDIAN_FLOOR
 
+	_refresh_pins()
+	_refresh_menu()
+	_refresh_panels()
+
+
+func _refresh_pins() -> void:
+	var sig := ",".join(PackedStringArray(gs.pins))
+	if sig != _pins_drawn:
+		_pins_drawn = sig
+		for c in pin_bar.get_children():
+			c.queue_free()
+		for id in gs.pins:
+			if not PANELS.has(id):
+				continue
+			var b := _icon_button(PANELS[id].icon, PANELS[id].title, Vector2(104, 104))
+			b.pressed.connect(_on_pin_pressed.bind(id))
+			b.set_meta("panel", id)
+			var hl := _box(Color("5a4880"), 10, 10)
+			hl.border_color = COL_GOLD
+			hl.set_border_width_all(3)
+			b.add_theme_stylebox_override("pressed", hl)
+			b.add_theme_stylebox_override("hover_pressed", hl)
+			pin_bar.add_child(b)
+	for b in pin_bar.get_children():
+		if b.has_meta("panel"):
+			b.button_pressed = b.get_meta("panel") == current_page
+
+
+func _refresh_menu() -> void:
+	setup_pins_btn.text = "Done" if pin_edit else "Setup pins"
+	pin_hint.visible = pin_edit
+	pin_hint.text = "Tap a button to pin or unpin it on the bottom bar (%d/%d)." % [gs.pins.size(), gs.MAX_PINS]
+	for id in menu_items:
+		var marker: Control = menu_items[id]
+		marker.visible = pin_edit and gs.pins.has(id)
+
+
+func _refresh_panels() -> void:
 	for slot in Data.GEAR_ORDER:
 		var row: Dictionary = gear_rows[slot]
 		var lvl: int = gs.gear[slot]
@@ -206,7 +339,8 @@ func _refresh() -> void:
 		row.button.text = "%s gold" % Data.fmt(gc) + ("\n%d crystal%s" % [cc, "" if cc == 1 else "s"] if cc > 0 else "")
 		row.button.disabled = not gs.can_afford(gc, cc)
 
-	party_box.get_children().map(func(c: Node) -> void: c.queue_free())
+	for c in party_box.get_children():
+		c.queue_free()
 	for id in Data.ADVENTURER_ORDER:
 		var row: Dictionary = adv_rows[id]
 		var a: Dictionary = Data.ADVENTURERS[id]
@@ -233,27 +367,38 @@ func _refresh() -> void:
 	refine_btn.disabled = can_make <= 0
 	premium_check.set_pressed_no_signal(gs.premium)
 
+	stats_page_label.text = "\n".join(PackedStringArray([
+		"Tap damage: %s" % Data.fmt(gs.tap_damage()),
+		"Party damage: %s/s" % Data.fmt(gs.party_dps()),
+		"Crit chance: %d%% (x%d damage)" % [roundi(gs.crit_chance() * 100.0), int(Data.CRIT_MULT)],
+		"Gold found: +%d%%" % roundi((gs.gold_mult() - 1.0) * 100.0),
+		"Party level: %d / %d  (+%d%% damage)" % [gs.party_level, Data.PARTY_LEVEL_CAP, roundi((gs.damage_mult() - 1.0) * 100.0)],
+		"Highest floor: %d" % gs.highest_floor,
+		"Monsters defeated: %s" % Data.fmt(gs.total_kills),
+		"Offline limit: %d hours%s" % [int(gs.offline_cap_seconds() / 3600.0), " (premium)" if gs.premium else ""],
+	]))
+
 
 # ---------------------------------------------------------------- effects
 
 func _spawn_float(text: String, color: Color, big: bool, small: bool, reward := false) -> void:
 	var l := Label.new()
 	l.text = text
-	l.add_theme_font_size_override("font_size", 44 if big else (24 if small else 34))
+	l.add_theme_font_size_override("font_size", 46 if big else (24 if small else 36))
 	l.add_theme_color_override("font_color", color)
 	l.add_theme_color_override("font_outline_color", Color(0, 0, 0))
 	l.add_theme_constant_override("outline_size", 8)
 	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	arena.add_child(l)
-	var center := arena.size * Vector2(0.5, 0.55)
-	var jitter := Vector2(randf_range(-110, 110), randf_range(-60, 30))
+	var center := monster_view.position + monster_view.size * Vector2(0.5, 0.45)
+	var jitter := Vector2(randf_range(-120, 120), randf_range(-80, 40))
 	if reward:
-		jitter = Vector2(0, 80)
+		jitter = Vector2(0, 120)
 	elif small:
-		jitter = Vector2(randf_range(-160, -80), randf_range(0, 60))
+		jitter = Vector2(randf_range(-200, -110), randf_range(20, 90))
 	l.position = center + jitter - Vector2(60, 0)
 	var tw := create_tween().set_parallel(true)
-	tw.tween_property(l, "position:y", l.position.y - (140.0 if reward else 110.0), 0.9).set_ease(Tween.EASE_OUT).set_trans(Tween.TRANS_CUBIC)
+	tw.tween_property(l, "position:y", l.position.y - (150.0 if reward else 120.0), 0.9).set_ease(Tween.EASE_OUT).set_trans(Tween.TRANS_CUBIC)
 	tw.tween_property(l, "modulate:a", 0.0, 0.9).set_delay(0.35)
 	tw.chain().tween_callback(l.queue_free)
 
@@ -278,100 +423,112 @@ func _build_ui() -> void:
 	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(bg)
 
-	var margin := MarginContainer.new()
-	margin.set_anchors_preset(Control.PRESET_FULL_RECT)
-	for side in ["left", "right", "top", "bottom"]:
-		margin.add_theme_constant_override("margin_" + side, 18)
-	add_child(margin)
+	_build_arena()
+	_build_top_bar()
+	_build_bottom_bar()
+	_build_overlay()
 
-	var root := VBoxContainer.new()
-	root.add_theme_constant_override("separation", 10)
-	margin.add_child(root)
+	toast = Label.new()
+	toast.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	toast.offset_top = TOP_H + top_inset + 140
+	toast.offset_left = 30
+	toast.offset_right = -30
+	toast.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	toast.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	toast.add_theme_font_size_override("font_size", 30)
+	toast.add_theme_color_override("font_outline_color", Color.BLACK)
+	toast.add_theme_constant_override("outline_size", 10)
+	toast.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	toast.visible = false
+	add_child(toast)
 
-	# Currencies
-	var top := HBoxContainer.new()
-	top.add_theme_constant_override("separation", 8)
-	root.add_child(top)
-	gold_label = _currency(top, "Gold", COL_GOLD)
-	essence_label = _currency(top, "Essence", COL_ESSENCE)
-	crystal_label = _currency(top, "Crystal", COL_CRYSTAL)
-	soul_label = _currency(top, "Soul", COL_SOUL)
 
-	# Party level
-	var lv_row := HBoxContainer.new()
-	root.add_child(lv_row)
+func _build_top_bar() -> void:
+	var bar := PanelContainer.new()
+	bar.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	bar.offset_bottom = TOP_H + top_inset
+	var sb := _box(Color(COL_PANEL, 0.96), 0)
+	sb.content_margin_left = 12
+	sb.content_margin_right = 12
+	sb.content_margin_top = 8 + top_inset
+	sb.content_margin_bottom = 8
+	bar.add_theme_stylebox_override("panel", sb)
+	add_child(bar)
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 6)
+	bar.add_child(v)
+
+	var row1 := HBoxContainer.new()
+	row1.add_theme_constant_override("separation", 10)
+	v.add_child(row1)
 	level_label = Label.new()
-	level_label.custom_minimum_size.x = 210
-	lv_row.add_child(level_label)
+	level_label.add_theme_font_size_override("font_size", 24)
+	level_label.add_theme_color_override("font_color", COL_XP)
+	level_label.custom_minimum_size.x = 80
+	row1.add_child(level_label)
 	var xp_stack := Control.new()
 	xp_stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	xp_stack.custom_minimum_size.y = 34
-	lv_row.add_child(xp_stack)
+	xp_stack.custom_minimum_size.y = 28
+	row1.add_child(xp_stack)
 	xp_bar = _bar(COL_XP)
-	xp_stack.add_child(xp_bar)
 	xp_bar.set_anchors_preset(Control.PRESET_FULL_RECT)
+	xp_stack.add_child(xp_bar)
 	xp_label = _small_label("", COL_TEXT)
 	xp_label.set_anchors_preset(Control.PRESET_FULL_RECT)
 	xp_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	xp_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	xp_stack.add_child(xp_label)
 
-	# Floor navigation
-	var floor_row := HBoxContainer.new()
-	root.add_child(floor_row)
-	prev_btn = Button.new()
-	prev_btn.text = " < "
-	prev_btn.pressed.connect(func() -> void: gs.change_floor(-1))
-	floor_row.add_child(prev_btn)
-	floor_label = Label.new()
-	floor_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	floor_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	floor_label.add_theme_font_size_override("font_size", 30)
-	floor_row.add_child(floor_label)
-	next_btn = Button.new()
-	next_btn.text = " > "
-	next_btn.pressed.connect(func() -> void: gs.change_floor(1))
-	floor_row.add_child(next_btn)
-	auto_check = CheckButton.new()
-	auto_check.text = "Climb"
-	auto_check.tooltip_text = "Automatically go up a floor after clearing it"
-	auto_check.toggled.connect(func(on: bool) -> void: gs.set_auto_advance(on))
-	floor_row.add_child(auto_check)
+	var row2 := HBoxContainer.new()
+	row2.add_theme_constant_override("separation", 8)
+	v.add_child(row2)
+	gold_label = _currency(row2, COL_GOLD)
+	essence_label = _currency(row2, COL_ESSENCE)
+	crystal_label = _currency(row2, COL_CRYSTAL)
+	soul_label = _currency(row2, COL_SOUL)
 
-	var kills_stack := Control.new()
-	kills_stack.custom_minimum_size.y = 26
-	root.add_child(kills_stack)
-	kills_bar = _bar(Color("8a6a44"))
-	kills_bar.set_anchors_preset(Control.PRESET_FULL_RECT)
-	kills_stack.add_child(kills_bar)
-	kills_label = _small_label("", COL_TEXT)
-	kills_label.set_anchors_preset(Control.PRESET_FULL_RECT)
-	kills_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	kills_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	kills_stack.add_child(kills_label)
 
-	# Arena
-	arena = Panel.new()
-	arena.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	arena.custom_minimum_size.y = 420
+func _build_arena() -> void:
+	arena = Control.new()
+	arena.set_anchors_preset(Control.PRESET_FULL_RECT)
+	arena.offset_top = TOP_H + top_inset
+	arena.offset_bottom = -BOTTOM_H
 	arena.clip_contents = true
 	arena.mouse_filter = Control.MOUSE_FILTER_STOP
-	arena.add_theme_stylebox_override("panel", _box(Color("261d36"), 16))
 	arena.gui_input.connect(_on_arena_input)
-	root.add_child(arena)
+	add_child(arena)
 
-	var arena_v := VBoxContainer.new()
-	arena_v.set_anchors_preset(Control.PRESET_FULL_RECT)
-	arena_v.offset_left = 20
-	arena_v.offset_right = -20
-	arena_v.offset_top = 14
-	arena_v.offset_bottom = -14
-	arena_v.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	arena.add_child(arena_v)
+	# Simple layered cave backdrop (placeholder art).
+	var back := ColorRect.new()
+	back.color = Color("231a30")
+	back.set_anchors_preset(Control.PRESET_FULL_RECT)
+	back.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	arena.add_child(back)
+	var floor_rect := ColorRect.new()
+	floor_rect.color = Color("2e2238")
+	floor_rect.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	floor_rect.offset_top = -330
+	floor_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	arena.add_child(floor_rect)
+
+	var head := VBoxContainer.new()
+	head.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	head.offset_left = 18
+	head.offset_right = -18
+	head.offset_top = 12
+	head.add_theme_constant_override("separation", 6)
+	head.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	arena.add_child(head)
+
+	zone_label = _small_label("", COL_DIM)
+	head.add_child(zone_label)
+	kills_bar = _bar(Color("8a6a44"))
+	kills_bar.custom_minimum_size.y = 8
+	head.add_child(kills_bar)
 
 	var name_row := HBoxContainer.new()
 	name_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	arena_v.add_child(name_row)
+	head.add_child(name_row)
 	monster_name = Label.new()
 	monster_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	monster_name.add_theme_font_size_override("font_size", 30)
@@ -383,7 +540,7 @@ func _build_ui() -> void:
 	var hp_stack := Control.new()
 	hp_stack.custom_minimum_size.y = 30
 	hp_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	arena_v.add_child(hp_stack)
+	head.add_child(hp_stack)
 	hp_bar = _bar(COL_HP)
 	hp_bar.set_anchors_preset(Control.PRESET_FULL_RECT)
 	hp_stack.add_child(hp_bar)
@@ -394,58 +551,248 @@ func _build_ui() -> void:
 	hp_stack.add_child(hp_label)
 
 	monster_view = MonsterView.new()
-	monster_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	monster_view.set_anchors_preset(Control.PRESET_FULL_RECT)
+	monster_view.offset_top = 190
+	monster_view.offset_bottom = -190
+	monster_view.offset_left = 70
+	monster_view.offset_right = -70
 	monster_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	arena_v.add_child(monster_view)
+	arena.add_child(monster_view)
 
+	tap_hint = _small_label("Tap anywhere to attack!", COL_DIM)
+	tap_hint.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	tap_hint.offset_top = 165
+	tap_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	arena.add_child(tap_hint)
+
+	# Floor controls on the right edge.
+	var side := VBoxContainer.new()
+	side.set_anchors_preset(Control.PRESET_CENTER_RIGHT)
+	side.offset_left = -96
+	side.offset_right = -12
+	side.offset_top = -170
+	side.offset_bottom = 170
+	side.alignment = BoxContainer.ALIGNMENT_CENTER
+	side.add_theme_constant_override("separation", 8)
+	arena.add_child(side)
+	up_btn = _icon_button("up", "", Vector2(84, 72))
+	up_btn.tooltip_text = "Next floor"
+	up_btn.pressed.connect(func() -> void: gs.change_floor(1))
+	side.add_child(up_btn)
+	floor_num_label = Label.new()
+	floor_num_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	floor_num_label.add_theme_font_size_override("font_size", 32)
+	var fl_panel := PanelContainer.new()
+	fl_panel.add_theme_stylebox_override("panel", _box(Color(0, 0, 0, 0.45), 10, 6))
+	fl_panel.add_child(floor_num_label)
+	side.add_child(fl_panel)
+	down_btn = _icon_button("down", "", Vector2(84, 72))
+	down_btn.tooltip_text = "Previous floor"
+	down_btn.pressed.connect(func() -> void: gs.change_floor(-1))
+	side.add_child(down_btn)
+	auto_btn = Button.new()
+	auto_btn.toggle_mode = true
+	auto_btn.custom_minimum_size = Vector2(84, 56)
+	auto_btn.add_theme_font_size_override("font_size", 22)
+	auto_btn.tooltip_text = "Auto: climb a floor after clearing it. Stay: farm this floor."
+	auto_btn.add_theme_stylebox_override("pressed", _box(Color("3f8a3a"), 10, 6))
+	auto_btn.add_theme_stylebox_override("hover_pressed", _box(Color("4f9a4a"), 10, 6))
+	auto_btn.toggled.connect(func(on: bool) -> void: gs.set_auto_advance(on))
+	side.add_child(auto_btn)
+
+	# Bottom of the fight area: guardian challenge, stats, party.
+	var foot := VBoxContainer.new()
+	foot.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	foot.offset_left = 18
+	foot.offset_right = -18
+	foot.offset_bottom = -14
+	foot.offset_top = -150
+	foot.alignment = BoxContainer.ALIGNMENT_END
+	foot.add_theme_constant_override("separation", 8)
+	foot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	arena.add_child(foot)
+	challenge_btn = Button.new()
+	challenge_btn.text = "Challenge the Goblin Elite"
+	challenge_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	challenge_btn.add_theme_color_override("font_color", COL_SOUL)
+	challenge_btn.pressed.connect(func() -> void: gs.challenge_guardian())
+	foot.add_child(challenge_btn)
+	stats_label = _small_label("", COL_DIM)
+	foot.add_child(stats_label)
 	party_box = HBoxContainer.new()
 	party_box.add_theme_constant_override("separation", 10)
 	party_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	arena_v.add_child(party_box)
+	foot.add_child(party_box)
 
-	tap_hint = _small_label("Tap to attack!", COL_DIM)
-	tap_hint.set_anchors_preset(Control.PRESET_CENTER_TOP)
-	tap_hint.position.y = 90
-	tap_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	tap_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	arena.add_child(tap_hint)
-	tap_hint.resized.connect(func() -> void: tap_hint.position.x = (arena.size.x - tap_hint.size.x) * 0.5)
-	arena.resized.connect(func() -> void: tap_hint.position.x = (arena.size.x - tap_hint.size.x) * 0.5)
 
-	stats_label = Label.new()
-	stats_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	stats_label.add_theme_color_override("font_color", COL_DIM)
-	root.add_child(stats_label)
+func _build_bottom_bar() -> void:
+	var bar := PanelContainer.new()
+	bar.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	bar.offset_top = -BOTTOM_H
+	var sb := _box(COL_PANEL, 0, 10)
+	bar.add_theme_stylebox_override("panel", sb)
+	add_child(bar)
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 10)
+	bar.add_child(h)
+	pin_bar = HBoxContainer.new()
+	pin_bar.add_theme_constant_override("separation", 10)
+	pin_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	h.add_child(pin_bar)
+	menu_btn = _icon_button("menu", "Menu", Vector2(104, 104))
+	menu_btn.toggle_mode = false
+	menu_icon = menu_btn.get_meta("icon")
+	menu_btn.pressed.connect(_on_menu_pressed)
+	h.add_child(menu_btn)
 
-	challenge_btn = Button.new()
-	challenge_btn.text = "Challenge the Goblin Elite (floor 10)"
-	challenge_btn.add_theme_color_override("font_color", COL_SOUL)
-	challenge_btn.pressed.connect(func() -> void: gs.challenge_guardian())
-	root.add_child(challenge_btn)
 
-	# Shop tabs
-	var tabs := TabContainer.new()
-	tabs.custom_minimum_size.y = 440
-	root.add_child(tabs)
-	tabs.add_child(_build_gear_tab())
-	tabs.add_child(_build_party_tab())
-	tabs.add_child(_build_furnace_tab())
-	tabs.add_child(_build_admin_tab())
+func _build_overlay() -> void:
+	overlay = Panel.new()
+	overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	overlay.offset_top = TOP_H + top_inset
+	overlay.offset_bottom = -BOTTOM_H
+	overlay.add_theme_stylebox_override("panel", _box(Color(0.05, 0.03, 0.08, 0.86), 0))
+	overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	overlay.visible = false
+	add_child(overlay)
 
-	# Toast on top of everything
-	toast = Label.new()
-	toast.set_anchors_preset(Control.PRESET_TOP_WIDE)
-	toast.offset_top = 560
-	toast.offset_left = 30
-	toast.offset_right = -30
-	toast.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	toast.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	toast.add_theme_font_size_override("font_size", 30)
-	toast.add_theme_color_override("font_outline_color", Color.BLACK)
-	toast.add_theme_constant_override("outline_size", 10)
-	toast.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	toast.visible = false
-	add_child(toast)
+	var margin := MarginContainer.new()
+	margin.set_anchors_preset(Control.PRESET_FULL_RECT)
+	for side in ["left", "right", "top", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 18)
+	overlay.add_child(margin)
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 12)
+	margin.add_child(v)
+
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 12)
+	v.add_child(header)
+	back_btn = Button.new()
+	back_btn.text = "< Menu"
+	back_btn.pressed.connect(func() -> void: open_page("menu"))
+	header.add_child(back_btn)
+	overlay_title = Label.new()
+	overlay_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	overlay_title.add_theme_font_size_override("font_size", 34)
+	header.add_child(overlay_title)
+	setup_pins_btn = Button.new()
+	setup_pins_btn.add_theme_font_size_override("font_size", 22)
+	setup_pins_btn.pressed.connect(func() -> void:
+		pin_edit = not pin_edit
+		_refresh())
+	header.add_child(setup_pins_btn)
+
+	var body := Control.new()
+	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	v.add_child(body)
+	var add_page := func(id: String, page: Control) -> void:
+		page.set_anchors_preset(Control.PRESET_FULL_RECT)
+		page.visible = false
+		body.add_child(page)
+		pages[id] = page
+	add_page.call("menu", _build_menu_page())
+	add_page.call("gear", _build_gear_tab())
+	add_page.call("adventurers", _build_party_tab())
+	add_page.call("furnace", _build_furnace_tab())
+	add_page.call("stats", _build_stats_page())
+	add_page.call("admin", _build_admin_tab())
+
+
+func _build_menu_page() -> Control:
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	var v := VBoxContainer.new()
+	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	v.add_theme_constant_override("separation", 14)
+	scroll.add_child(v)
+
+	pin_hint = _small_label("", COL_GOLD)
+	pin_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	v.add_child(pin_hint)
+
+	var sections := [["Permanent", "permanent"], ["This Prestige", "prestige"], ["Miscellaneous", "misc"]]
+	for sec in sections:
+		var title := Label.new()
+		title.text = sec[0]
+		title.add_theme_font_size_override("font_size", 26)
+		var tp := PanelContainer.new()
+		var tsb := _box(Color("4a3a5a"), 6, 6)
+		tsb.content_margin_left = 16
+		tp.add_theme_stylebox_override("panel", tsb)
+		tp.add_child(title)
+		v.add_child(tp)
+		var grid := GridContainer.new()
+		grid.columns = 4
+		grid.add_theme_constant_override("h_separation", 24)
+		grid.add_theme_constant_override("v_separation", 14)
+		var center := CenterContainer.new()
+		center.add_child(grid)
+		v.add_child(center)
+		if sec[1] == "permanent":
+			for l in LOCKED:
+				grid.add_child(_menu_tile(l[1], l[0], "", l[2]))
+		else:
+			for id in PANEL_ORDER:
+				if PANELS[id].section == sec[1]:
+					grid.add_child(_menu_tile(PANELS[id].icon, PANELS[id].title, id, ""))
+	return scroll
+
+
+func _menu_tile(icon_name: String, title: String, id: String, locked_text: String) -> Control:
+	var tile := VBoxContainer.new()
+	tile.add_theme_constant_override("separation", 4)
+	var b := _icon_button("lock" if locked_text != "" else icon_name, "", Vector2(112, 104))
+	tile.add_child(b)
+	var l := _small_label(title if locked_text == "" else "%s\n%s" % [title, locked_text], COL_TEXT if locked_text == "" else COL_DIM)
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	tile.add_child(l)
+	if locked_text != "":
+		b.disabled = true
+		b.get_meta("icon").dim = true
+		b.tooltip_text = "Not in the prototype yet"
+	else:
+		b.pressed.connect(_on_menu_item.bind(id))
+		var marker := _small_label("PIN", COL_GOLD)
+		marker.add_theme_font_size_override("font_size", 16)
+		marker.position = Vector2(6, 2)
+		b.add_child(marker)
+		menu_items[id] = marker
+	return tile
+
+
+func _build_stats_page() -> Control:
+	var v := VBoxContainer.new()
+	stats_page_label = Label.new()
+	stats_page_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	v.add_child(stats_page_label)
+	return v
+
+
+func _icon_button(icon_name: String, caption: String, min_size: Vector2) -> Button:
+	var b := Button.new()
+	b.custom_minimum_size = min_size
+	b.toggle_mode = caption != ""
+	b.action_mode = BaseButton.ACTION_MODE_BUTTON_PRESS if caption != "" else BaseButton.ACTION_MODE_BUTTON_RELEASE
+	var icon := PixelIcon.new()
+	icon.icon = icon_name
+	icon.set_anchors_preset(Control.PRESET_FULL_RECT)
+	icon.offset_left = 12
+	icon.offset_right = -12
+	icon.offset_top = 10
+	icon.offset_bottom = -26 if caption != "" else -10
+	b.add_child(icon)
+	b.set_meta("icon", icon)
+	if caption != "":
+		var l := _small_label(caption, COL_TEXT)
+		l.add_theme_font_size_override("font_size", 16)
+		l.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+		l.offset_top = -26
+		l.offset_bottom = -4
+		l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		b.add_child(l)
+	b.disabled = false
+	return b
 
 
 func _build_gear_tab() -> Control:
@@ -613,26 +960,20 @@ func _make_chip(n: String, lvl: int, color: Color) -> Control:
 	return p
 
 
-func _currency(parent: Control, n: String, color: Color) -> Label:
-	var p := PanelContainer.new()
-	p.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	p.add_theme_stylebox_override("panel", _box(COL_PANEL, 10, 8))
-	parent.add_child(p)
-	var v := VBoxContainer.new()
-	v.add_theme_constant_override("separation", 0)
-	p.add_child(v)
-	var cap := HBoxContainer.new()
-	v.add_child(cap)
+func _currency(parent: Control, color: Color) -> Label:
+	var h := HBoxContainer.new()
+	h.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	h.add_theme_constant_override("separation", 6)
+	parent.add_child(h)
 	var icon := ColorRect.new()
 	icon.color = color
-	icon.custom_minimum_size = Vector2(14, 14)
+	icon.custom_minimum_size = Vector2(16, 16)
 	icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	cap.add_child(icon)
-	cap.add_child(_small_label(n, COL_DIM))
+	h.add_child(icon)
 	var value := Label.new()
 	value.add_theme_color_override("font_color", color)
-	value.add_theme_font_size_override("font_size", 30)
-	v.add_child(value)
+	value.add_theme_font_size_override("font_size", 24)
+	h.add_child(value)
 	return value
 
 
